@@ -1,0 +1,225 @@
+Subject: [PATCH] avaota-f2: boot an OpenSBI firmware image from SD
+
+Use the factory geometry for 128 MiB DDR and retain the memory test.
+Read the raw SD payload with single-sector PIO and validate the legacy
+uImage header and payload CRCs before handing off to OpenSBI.
+
+Upstream-Status: Inappropriate [board-specific SD layout]
+
+diff --git a/boards/avaota-f2/Kconfig b/boards/avaota-f2/Kconfig
+index a3746ff..2b45254 100644
+--- a/boards/avaota-f2/Kconfig
++++ b/boards/avaota-f2/Kconfig
+@@ -4,3 +4,7 @@ config BOARD_AVAOTA_F2
+ 	bool "Avaota F2"
+ 	depends on ARCH_CPU_E907 || ARCH_CPU_C907
+ 	select SOC_SUN252IW1
++
++config AVAOTA_F2_SD_BOOT
++	bool "Build the SD boot SPL"
++	depends on BOARD_AVAOTA_F2 && ARCH_CPU_C907 && ARCH_RISCV64 && APP_SRAM
+diff --git a/boards/avaota-f2/Makefile b/boards/avaota-f2/Makefile
+index 3c7b3b9..6c2ef6f 100644
+--- a/boards/avaota-f2/Makefile
++++ b/boards/avaota-f2/Makefile
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0+
+ include $(srctree)/boards/Makefile.common
+ board-soc := sun252iw1
+-apps-sram-y := app
++apps-sram-y := $(if $(CONFIG_AVAOTA_F2_SD_BOOT),sd_boot,app)
+ apps-sram-$(CONFIG_ARCH_SMP) += smp_test
+ apps-sram-$(CONFIG_COMPONENT_COREMARK) += coremark
+ apps-sram-$(CONFIG_DRIVER_DISPLAY) += disp_test
+diff --git a/boards/avaota-f2/app_sram/sd_boot/main.c b/boards/avaota-f2/app_sram/sd_boot/main.c
+new file mode 100644
+index 0000000..5b14520
+--- /dev/null
++++ b/boards/avaota-f2/app_sram/sd_boot/main.c
+@@ -0,0 +1,144 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#include <drivers/clk/clk.h>
++#include <drivers/dram/dram.h>
++#include <drivers/mmc/sdcard.h>
++#include <drivers/mmc/sdhci.h>
++#include <drivers/pmu/axp.h>
++#include <drivers/serial/serial.h>
++#include <dt-bindings/soc/sun252iw1.h>
++#include <dt-compatible/dram-dt.h>
++#include <dt-compatible/i2c-dt.h>
++#include <dt-compatible/mmc-dt.h>
++#include <io.h>
++#include <log.h>
++
++#define SECTOR_SIZE 512U
++#define SBI_LBA 256U /* 128 KiB, as specified by the Wic layout. */
++#define SBI_LOAD_ADDR 0x40f80000U
++#define SBI_MAX_SIZE 0x02000000U
++#define UIMAGE_MAGIC 0x27051956U
++#define UIMAGE_HEADER_SIZE 64U
++
++static uint32_t crc32(const uint8_t *data, size_t size)
++{
++	uint32_t crc = 0xffffffffU;
++
++	for (size_t i = 0; i < size; i++) {
++		crc ^= data[i];
++		for (unsigned int bit = 0; bit < 8; bit++)
++			crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320U : 0U);
++	}
++
++	return ~crc;
++}
++
++static uint32_t read_be32(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++	       ((uint32_t)p[2] << 8) | p[3];
++}
++
++static int boot_opensbi(sdmmc_pdata_t *card, uint8_t *sector)
++{
++	uint8_t *firmware = (uint8_t *)(uintptr_t)SBI_LOAD_ADDR;
++	uint32_t header_crc, size, data_crc, first, blocks;
++	uintptr_t hartid;
++
++	if (sdmmc_blk_read(card, sector, SBI_LBA, 1) != 1) {
++		pr_err("OpenSBI header read failed\n");
++		return -1;
++	}
++
++	header_crc = read_be32(sector + 4);
++	size = read_be32(sector + 12);
++	data_crc = read_be32(sector + 24);
++	memset(sector + 4, 0, 4);
++	if (read_be32(sector) != UIMAGE_MAGIC ||
++	    crc32(sector, UIMAGE_HEADER_SIZE) != header_crc ||
++	    read_be32(sector + 16) != SBI_LOAD_ADDR ||
++	    read_be32(sector + 20) != SBI_LOAD_ADDR ||
++	    sector[31] != 0 || !size || size > SBI_MAX_SIZE) {
++		pr_err("Invalid OpenSBI uImage header\n");
++		return -1;
++	}
++
++	first = min(size, SECTOR_SIZE - UIMAGE_HEADER_SIZE);
++	memcpy(firmware, sector + UIMAGE_HEADER_SIZE, first);
++	blocks = (size - first + SECTOR_SIZE - 1) / SECTOR_SIZE;
++	pr_info("Reading OpenSBI payload: %u bytes\n", size);
++	/* Single-sector PIO is the known working path on this controller. */
++	for (uint32_t i = 0; i < blocks; i++) {
++		uint32_t lba = SBI_LBA + 1 + i;
++
++		if (sdmmc_blk_read(card, firmware + first + i * SECTOR_SIZE, lba, 1) != 1) {
++			pr_err("OpenSBI read failed at LBA %u\n", lba);
++			return -1;
++		}
++	}
++	if (crc32(firmware, size) != data_crc) {
++		pr_err("OpenSBI payload CRC32 mismatch\n");
++		return -1;
++	}
++
++	pr_info("OpenSBI payload CRC32 %08x OK\n", data_crc);
++	__asm__ volatile("csrr %0, mhartid" : "=r"(hartid));
++	__asm__ volatile("fence rw, rw; fence.i" ::: "memory");
++	((void (*)(uintptr_t, uintptr_t, uintptr_t))(uintptr_t)SBI_LOAD_ADDR)(hartid, 0, 0);
++	return -1;
++}
++
++int main(void)
++{
++	axp_pmu_t pmu;
++	sunxi_i2c_t i2c;
++	sunxi_dram_t dram;
++	sunxi_sdhci_t host = { 0 };
++	sdmmc_pdata_t card = { 0 };
++
++	if (sunxi_serial_init_stdout() != DRIVER_OK)
++		return -1;
++
++	pr_info("Avaota F2 SD SPL\n");
++	sunxi_clk_init();
++	/* Restore the GPIO mux when the board bypasses the PMC. */
++	if (!(readl(SUNXI_RTC_PMC_BYPASS_STATUS) & BIT(0)))
++		writel(BIT(0) | BIT(1) | BIT(2) | BIT(5), SUNXI_RTC_IOMODE_CTL);
++
++	if (sunxi_i2c_dt_read_alias(&i2c, "i2c2") != DRIVER_OK || pmu_axp333_config(&pmu, &i2c) != DRIVER_OK) {
++		pr_err("AXP333 configuration failed\n");
++		return -1;
++	}
++	sunxi_i2c_init(&i2c);
++	if (pmu_axp333_init(&pmu) < 0 || pmu_axp333_set_vol(&pmu, "dcdc2", 1500, 1) != 0) {
++		pr_err("AXP333 DDR power failed\n");
++		return -1;
++	}
++	if (sunxi_dram_dt_read_alias(&dram, "dram0") != DRIVER_OK) {
++		pr_err("DDR configuration failed\n");
++		return -1;
++	}
++
++	/* Keep the factory geometry and skip the driver's alias scan. */
++	dram.parameters[offsetof(dram_para_t, dram_tpr13) / sizeof(uint32_t)] |= BIT(0);
++	if (sunxi_dram_init(&dram) != 128) {
++		pr_err("DDR init failed: %u MiB\n", dram.size);
++		return -1;
++	}
++	pr_info("DDR: %u MiB\n", dram.size);
++
++	if (sunxi_sdhci_dt_read_alias(&host, "mmc0") != DRIVER_OK || sunxi_sdhci_init(&host) != 0) {
++		pr_err("SD controller init failed\n");
++		return -1;
++	}
++	if (sdmmc_init(&card, &host) != 0) {
++		pr_err("SD card init failed\n");
++		return -1;
++	}
++
++	return boot_opensbi(&card, (uint8_t *)dram.memory_base);
++}
+diff --git a/boards/avaota-f2/board.dts b/boards/avaota-f2/board.dts
+index 2d1c3a1..3bf9322 100644
+--- a/boards/avaota-f2/board.dts
++++ b/boards/avaota-f2/board.dts
+@@ -68,7 +68,7 @@
+ 			<0x00000000>, // 0x001d0000 for training
+ 			<0x00460000>,
+ 			<0x00000055>,
+-			<0x34040500>,
++			<0x34040100>,
+ 			<0x00000000>,
+ 			<0x00000000>,
+ 			<0x00000000>,
+diff --git a/boards/avaota-f2/configs/sd_boot_defconfig b/boards/avaota-f2/configs/sd_boot_defconfig
+new file mode 100644
+index 0000000..9c8f693
+--- /dev/null
++++ b/boards/avaota-f2/configs/sd_boot_defconfig
+@@ -0,0 +1,23 @@
++# SPDX-License-Identifier: GPL-2.0+
++CONFIG_BUILD_RELEASE=y
++CONFIG_OPTIMIZE_FOR_SIZE=y
++CONFIG_APP_SRAM=y
++CONFIG_ARCH_RISCV64=y
++CONFIG_ARCH_CPU_C907=y
++CONFIG_ARCH_RISCV64_ABI_LP64=y
++CONFIG_ARCH_BOOT=y
++CONFIG_BACKTRACE_MIN=y
++CONFIG_SYS_BOARD="avaota-f2"
++CONFIG_SPL_BIN_TEXT_BASE=0x00100000
++CONFIG_SPL_BIN_MAX_SIZE=0x00020000
++CONFIG_SPL_FEL_TEXT_BASE=0x00100000
++CONFIG_SPL_FEL_MAX_SIZE=0x00020000
++CONFIG_DRIVER_CLK=y
++CONFIG_DRIVER_GPIO_V2=y
++CONFIG_DRIVER_I2C=y
++CONFIG_DRIVER_MMC=y
++CONFIG_DRIVER_PMIC_AXP=y
++CONFIG_DRIVER_DRAM=y
++CONFIG_DRIVER_SERIAL=y
++CONFIG_BOARD_AVAOTA_F2=y
++CONFIG_AVAOTA_F2_SD_BOOT=y

@@ -1,0 +1,11 @@
+/AvaotaF2/
+/OpenSBI/
+/SyterKit/
+/tina-backup/
+/*.img
+/*.wic
+/*.wic.*
+/build/
+/layers/
+/downloads/
+/sstate-cache/

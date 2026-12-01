@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+# The BootROM looks for eGON at LBA 16. The SPL loads OpenSBI at LBA 256.
+# The kernel command line uses MBR PARTUUID a0f20001-01.
+bootloader --ptable msdos --diskid 0xa0f20001
+part --source rawcopy --sourceparams="file=avaota-f2-spl.bin" --no-table --ondisk mmcblk0 --offset 8K
+part --source rawcopy --sourceparams="file=avaota-f2-boot.uimg" --no-table --ondisk mmcblk0 --offset 128K
+part / --source rootfs --ondisk mmcblk0 --fstype=ext4 --label rootfs --use-uuid --align 1024 --size 64M

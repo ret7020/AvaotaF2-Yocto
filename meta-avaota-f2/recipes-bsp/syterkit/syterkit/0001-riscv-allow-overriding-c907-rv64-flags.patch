@@ -1,0 +1,27 @@
+Subject: [PATCH] riscv: allow overriding C907 RV64 compiler flags
+
+Keep the C907 defaults and allow the Avaota F2 build to use the scalar
+C906 target of its XuanTie compiler.
+
+Upstream-Status: Pending
+
+diff --git a/arch/riscv/cpu/c907/Makefile b/arch/riscv/cpu/c907/Makefile
+index b81615a..cd85c66 100644
+--- a/arch/riscv/cpu/c907/Makefile
++++ b/arch/riscv/cpu/c907/Makefile
+@@ -12,12 +12,9 @@ c907_abi := lp64
+ else
+ c907_abi := lp64d
+ endif
+-KBUILD_CFLAGS += -mcpu=c907fdv -mabi=$(c907_abi) \
+-	-mcmodel=medlow -mstrict-align -mtune=c907 \
+-	$(call unquote,$(CONFIG_ARCH_EXTRA_CFLAG))
+-KBUILD_AFLAGS += -mcpu=c907fdv -mabi=$(c907_abi) \
+-	-mcmodel=medlow -mstrict-align -mtune=c907 \
+-	$(call unquote,$(CONFIG_ARCH_EXTRA_CFLAG))
++C907_RV64_FLAGS ?= -mcpu=c907fdv -mtune=c907 $(call unquote,$(CONFIG_ARCH_EXTRA_CFLAG))
++KBUILD_CFLAGS += $(C907_RV64_FLAGS) -mabi=$(c907_abi) -mcmodel=medlow -mstrict-align
++KBUILD_AFLAGS += $(C907_RV64_FLAGS) -mabi=$(c907_abi) -mcmodel=medlow -mstrict-align
+ KBUILD_LDFLAGS += -m elf64lriscv
+ endif
+ ifeq ($(CONFIG_ARCH_RISCV32),y)

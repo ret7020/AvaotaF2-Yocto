@@ -1,0 +1,42 @@
+header:
+  version: 22
+
+distro: avaota-f2
+machine: avaota-f2-sd
+target: avaota-f2-image
+
+repos:
+  project:
+    path: .
+    layers:
+      meta-avaota-f2:
+
+  bitbake:
+    url: https://git.openembedded.org/bitbake
+    path: layers/bitbake
+    tag: yocto-6.0.4
+    commit: 51fd94a67fa17650a9ff623492005972bbc7d26f
+    layers:
+      .: disabled
+
+  openembedded-core:
+    url: https://git.openembedded.org/openembedded-core
+    path: layers/openembedded-core
+    tag: yocto-6.0.4
+    commit: 0f03c732a0a2d0506b41b1abe60b3f368b2300dc
+    layers:
+      meta:
+
+local_conf_header:
+  build: |
+    DL_DIR = "${TOPDIR}/../downloads"
+    PATCHRESOLVE = "noop"
+    BB_GIT_SHALLOW = "1"
+    GNU_MIRROR = "https://ftp.gnu.org/gnu"
+    PREMIRRORS:prepend = "\
+        git://git.savannah.gnu.org/git/config.git https://downloads.yoctoproject.org/mirror/sources/ \n \
+        git://sourceware.org/git/bzip2-tests.git https://downloads.yoctoproject.org/mirror/sources/ \n \
+        https?://.*/.* https://downloads.yoctoproject.org/mirror/sources/ \n \
+    "
+    INHERIT += "rm_work"
+    BB_DISKMON_DIRS = "STOPTASKS,${TMPDIR},2G,100K STOPTASKS,${DL_DIR},2G,100K"

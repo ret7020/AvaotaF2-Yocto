@@ -1,0 +1,26 @@
+Subject: [PATCH] sun252i-v861: encode T-Head cache operations
+
+Upstream-Status: Pending
+
+diff --git a/platform/generic/allwinner/sun252i-v861.c b/platform/generic/allwinner/sun252i-v861.c
+index 9253f0d..69d0747 100644
+--- a/platform/generic/allwinner/sun252i-v861.c
++++ b/platform/generic/allwinner/sun252i-v861.c
+@@ -106,8 +106,8 @@ int sun252i_v861_hart_stop(void)
+ 	csr_clear(THEAD_C9XX_CSR_MHINT, (1 << 2) | (1 << 15) | (1 <<20));
+ 
+ 	/* Clean and invalidate core's dcache */
+-	asm volatile("dcache.ciall");
+-	asm volatile("sync.is");
++	/* T-Head dcache.ciall and sync.is. */
++	asm volatile(".word 0x0030000b\n\t.word 0x01b0000b" ::: "memory");
+ 
+ 	/* Close the Dcache */
+ 	csr_clear(THEAD_C9XX_CSR_MHCR, 0x1 << 1);
+@@ -267,4 +267,4 @@ static const struct fdt_match sun252i_v861_match[] = {
+ const struct fdt_driver sun252i_v861 = {
+ 	.match_table = sun252i_v861_match,
+ 	.init = sun252i_v861_platform_driver_init,
+-};
+\ No newline at end of file
++};
